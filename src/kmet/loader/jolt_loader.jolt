@@ -171,6 +171,21 @@
   [l]
   (jl/unloaded? (jolt-of l)))
 
+(defn evicted
+  "The host namespaces L evicted to install its own versions under their
+   names, sorted. See `jolt.loader/evicted`; answers on an unloaded loader,
+   because restoring is what follows `unload!`."
+  [l]
+  (jl/evicted (jolt-of l)))
+
+(defn restore-evicted!
+  "Reload from the host's roots each namespace L evicted, answering
+   `{:restored [names] :skipped [names]}`. Call after `unload!`: a name
+   another context still owns is skipped and stays recorded. See
+   `jolt.loader/restore-evicted!`."
+  [l]
+  (jl/restore-evicted! (jolt-of l)))
+
 (defn status
   "Jolt's diagnostics map for L (kmet's `status` is the portable view)."
   [l]

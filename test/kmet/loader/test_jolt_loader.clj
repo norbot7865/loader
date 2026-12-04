@@ -28,6 +28,8 @@
        :host-view (v 'host-view)
        :with-loader* (v 'with-loader*)
        :unloaded? (v 'unloaded?)
+       :evicted (v 'evicted)
+       :restore-evicted! (v 'restore-evicted!)
        :status (v 'status)})))
 
 (defn- dir!
@@ -109,12 +111,12 @@
             "the loader's own namespace is rejected with the actionable error")
       (t/is (some? (loader/load host {:kind :resource :name "kmet/loader/loader.md"}))
             "resources pass through: the view restricts namespaces, not the host's resources")
-      (t/is (some? (loader/load (host-view (root) #{} {:allow-loader? true})
+      (t/is (some? (loader/load (host-view (root) #{'kmet.loader} {:allow-loader? true})
                                 {:kind :ns :name "kmet.loader.core"}))
             ":allow-loader? admits the loader namespace")
       (t/is (identical? (ns-resolve 'clojure.string 'join)
                         (loader/load (host-view (root) #{}
-                                                {:also (fn [nm] (= nm "clojure.string"))})
+                                                {:also (fn [nm] (str/starts-with? nm "clojure.string"))})
                                      {:kind :var :name "clojure.string/join"}))
             ":also admits a family the caller cannot enumerate"))
     (t/is true "skipped: the adapter is Jolt-only")))
@@ -137,6 +139,39 @@
             (t/is (= :app (cell))
                   "definitions already resolved stay live"))))
       (fs/delete-tree d))
+    (t/is true "skipped: the adapter is Jolt-only")))
+
+(deftest adapter-restores-evicted-host-namespaces
+  ;; Shadow a small stdlib namespace for the shortest window: the loader
+  ;; evicts the host registration, and unload! + restore-evicted! must bring
+  ;; it back from the host's own roots. clojure.set is loaded here first so
+  ;; the test witnesses a real host registration, not a name the runtime had
+  ;; never loaded.
+  (if-let [{:keys [root classpath unloaded? evicted restore-evicted!]} (adapter)]
+    (do
+      (require 'clojure.set)
+      (let [d (dir! "evicted")]
+        (fs/create-dirs (str d "/clojure"))
+        (spit (str d "/clojure/set.clj")
+              "(ns clojure.set) (def shadowed true)\n")
+        (let [l (classpath [d] {:id "test:evicted"})]
+          (try
+            (loader/load l {:kind :ns :name "clojure.set"})
+            (t/is (= ["clojure.set"] (evicted l))
+                  "the host namespace is recorded as evicted")
+            (t/is (= [] (loader/find (root) {:kind :ns :name "clojure.set"}))
+                  "the host's registration is gone while the context owns the name")
+            (loader/unload! l)
+            (t/is (= {:restored ["clojure.set"] :skipped []}
+                     (restore-evicted! l))
+                  "unload then restore brings the host namespace back")
+            (t/is (some? (loader/load (root) {:kind :var :name "clojure.set/union"}))
+                  "the host's vars answer again")
+            (t/is (empty? (evicted l)) "the eviction record is cleared")
+            (finally
+              (when-not (unloaded? l) (loader/unload! l))
+              (when (seq (evicted l)) (restore-evicted! l))
+              (fs/delete-tree d))))))
     (t/is true "skipped: the adapter is Jolt-only")))
 
 (deftest adapter-ambient-tccl

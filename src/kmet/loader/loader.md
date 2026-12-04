@@ -863,7 +863,8 @@ loader. Cases 14 and 16 have *host* strengthenings in the Jolt suite that
 the portable cases cannot express (a replaced registration surviving
 `unload!`; a context-owned name evicted from the process-global registry),
 and `test/kmet/loader/test_jolt_loader.clj` mirrors the adapter's own contract
-(host view, var links, unload, ambient resources) on the kmet side.
+(host view, var links, unload, eviction restore, ambient resources) on the
+kmet side.
 
 ---
 
@@ -969,16 +970,21 @@ So M1's analyzer-visible loader state (per-loader roots/loaded-ns/data
 readers, the analyze-ctx field, defining capture in `emit-with-cells`) was
 not built. Nor was M2: classes, provider tables and type tables stay
 process-global, and `:class` requests have no backend on jolt (the SCI
-backend answers them from its injected class map). Nor M3: private sources
-compile fresh (only the host-root path uses the AOT cache), embedded
+backend answers them from its injected class map). Nor M3: embedded
 sources key by root-relative path, `dce` and state images remain
-single-loader, and the limits are recorded in the namespace docstring — a
-shadowing context evicts the host's registration (the runtime's loaded
-mark survives `remove-ns`, so a plain `require` does not restore it and
-`:reload` does), a host-side in-place reload of a context-owned name
-reuses that context's object and cells, and the per-name claim orders
-writers, not readers. Two more are deliberate and recorded here because a
-review will ask: `loaders-by-id` keeps every
+single-loader, and the limits are recorded in the namespace docstring.
+Jolt v0.8.28 closed the "private sources compile fresh" part: a
+context-private namespace now goes to the host AOT cache, keyed by its
+source, every namespace the compile loaded, the files it read and the data
+readers (v0.8.34 adds environment variables), while each context still
+gets its own var cells. A shadowing context evicts the host's registration
+(the runtime's loaded mark survives `remove-ns`, so a plain `require` does
+not restore it), and `jolt.loader/evicted` + `restore-evicted!` (v0.8.28)
+name and reload exactly that set; the loader adapter forwards both, and the
+extension runtime restores after `unload!`. A host-side in-place reload of
+a context-owned name reuses that context's object and cells, and the
+per-name claim orders writers, not readers. Two more are deliberate and
+recorded here because a review will ask: `loaders-by-id` keeps every
 loader ever constructed reachable — evaluated source finds its owning loader
 by id, including after close, so `:loader/unloaded` stays answerable — which
 is fine at one loader per extension and would want a closed-marker if a host
@@ -1237,10 +1243,11 @@ maps onto it without rework.
   carry a `bb test`-style task or a clojure.test main in its own alias.
 - `remove!` (OSGi's terminal uninstall: delete owned files/storage) — v1
   leaves it out; revisit if a loader ever owns a cache directory. No loader
-  owns one today: kmet's backends and Jolt's never write anything —
-  `jar-entry-source`'s "opens and closes per call, no handles are held, so
-  unload needs no cleanup" is the stance throughout — and `unload!` takes
-  back namespaces, not files. The caches that do exist belong to someone
-  else: Jolt's host AOT cache (the host-root path) and the extension
-  system's single-file temp dir (`kmet-ext-src`, keyed by the materialized
-  source's content), reusable by design and left to the OS temp reaper.
+  owns one today: kmet's backends write nothing, and Jolt's host AOT cache
+  belongs to the runtime — since v0.8.28 it also holds context-private
+  namespaces. `jar-entry-source`'s "opens and closes per call, no handles are
+  held, so unload needs no cleanup" is the stance throughout, and `unload!`
+  takes back namespaces, not files. The other cache that exists belongs to
+  the extension system: its single-file temp dir (`kmet-ext-src`, keyed by
+  the materialized source's content), reusable by design and left to the OS
+  temp reaper.
