@@ -18,8 +18,9 @@
    source string, `{:source …}` (read at load into a
    `{:namespace :source :load? :loader}` handle) or `{:handle …}`
    (already-linked, returned as-is). Resource values are strings, byte
-   arrays or thunks; `open-hit` turns them into streams."
-  (:require [clojure.java.io :as io]
+   arrays or thunks; `open-hit` turns them into streams. On jank, which has
+   no streams, `open-hit` answers the resource's text."
+  (:require #?@(:jank [] :default [[clojure.java.io :as io]])
             [kmet.loader.core :as loader]))
 
 (defn- source-atom
@@ -27,7 +28,8 @@
   [sources]
   (cond
     (map? sources) (atom sources)
-    (instance? clojure.lang.Atom sources) sources
+    #?(:jank (= "atom" (type sources))
+       :default (instance? clojure.lang.Atom sources)) sources
     :else (throw (ex-info "memory sources must be a map or an atom of a map"
                           {:type :loader/bad-sources :value sources}))))
 
@@ -88,7 +90,8 @@
     (let [v (get (:resources @sources) (:name hit))
           v (if (fn? v) (v) v)]
       (if (some? v)
-        (io/input-stream (if (string? v) (.getBytes v "UTF-8") v))
+        #?(:jank (str v)
+           :default (io/input-stream (if (string? v) (.getBytes v "UTF-8") v)))
         (throw (ex-info (str "in-memory resource " (:name hit) " not found")
                         {:type :loader/unreadable :kind :resource :name (:name hit)}))))))
 
