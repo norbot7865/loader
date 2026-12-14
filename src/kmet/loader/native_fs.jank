@@ -1,0 +1,40 @@
+(ns kmet.loader.native-fs
+  "The few babashka.fs calls kmet.loader.core needs, for ClojureNative.
+   Paths are strings; nothing here throws for a missing path."
+  (:require [clojure.string :as str]))
+
+(cpp/raw "#include <filesystem>
+#include <string>
+#include <system_error>
+#include <unistd.h>
+namespace kmet::loader::native_fs {
+  inline bool exists(std::string const &p) { std::error_code ec; return std::filesystem::exists(p, ec); }
+  inline bool directory(std::string const &p) { std::error_code ec; return std::filesystem::is_directory(p, ec); }
+  inline bool readable(std::string const &p) { return access(p.c_str(), R_OK) == 0; }
+  inline std::string absolute(std::string const &p) {
+    std::error_code ec;
+    auto const a{ std::filesystem::absolute(p, ec) };
+    return ec ? p : a.lexically_normal().string();
+  }
+}")
+
+(defn file
+  "Join PARTS with \"/\", as babashka.fs/file does for strings."
+  [& parts]
+  (str/join "/" (map str parts)))
+
+(defn exists? [p] (cpp/kmet.loader.native_fs.exists (str p)))
+(defn directory? [p] (cpp/kmet.loader.native_fs.directory (str p)))
+(defn readable? [p] (cpp/kmet.loader.native_fs.readable (str p)))
+(defn absolute [p] (cpp/kmet.loader.native_fs.absolute (str p)))
+
+(defn file-url
+  "A file: URL for P, shaped like java.io.File#toURL (\"file:/abs/path\")."
+  [p]
+  (str "file:" (absolute p)))
+
+(defn url->path
+  "The path of a file: URL, or nil for any other scheme."
+  [url]
+  (when (str/starts-with? url "file:")
+    (str/replace (subs url 5) #"^//" "")))
