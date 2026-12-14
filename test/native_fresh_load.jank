@@ -1,0 +1,25 @@
+(ns native-fresh-load
+  "Fresh-process check: the first thing this process loads from the fixture
+   roots goes through kmet.loader.native-loader, with no prior require.
+   Throws on failure. Run from the loader checkout:
+     jank --module-path src run test/native_fresh_load.jank"
+  (:require [kmet.loader.core :as ldr]
+            [kmet.loader.native-loader :as native]))
+
+(defn- check! [ok? what]
+  (when-not ok? (throw (ex-info (str "fresh load: " what) {})))
+  (println "ok" what))
+
+(check! (nil? (find-ns 'fix.native.greeter)) "fixture not loaded at start")
+(let [l (native/native-loader {:id "fresh" :roots ["test/fixtures/native"]})
+      n (ldr/load l {:kind :ns :name "fix.native.greeter"})]
+  (check! (= "hello, fresh" ((ns-resolve n 'greet) "fresh"))
+          "greeter and its .jank helper load from the roots")
+  (check! (= 1 @@(ns-resolve n 'evaluations)) "evaluated exactly once")
+  (check! (= "greeting = hello\n"
+             (ldr/load l {:kind :resource :name "fix/native/res/config.txt"}))
+          "resource opens to text")
+  (let [rep (ldr/unload! l)]
+    (check! (= ['fix.native.greeter] (get-in rep [:released :retained-namespaces]))
+            "unload! reports the namespaces that stay live")
+    (check! (ldr/unloaded? l) "loader closed")))

@@ -1,0 +1,9 @@
+(ns native-loader
+  "Run the ClojureNative code-backend suite. Throws on failure. Run from the
+   loader checkout: jank --module-path src:test run test/native_loader.jank"
+  (:require [clojure.test :as t]
+            [kmet.loader.test-native-loader]))
+
+(let [{:keys [fail error]} (t/run-tests 'kmet.loader.test-native-loader)]
+  (when (pos? (+ fail error))
+    (throw (ex-info "native loader backend tests failed" {:fail fail :error error}))))

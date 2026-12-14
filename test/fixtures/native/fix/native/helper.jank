@@ -1,0 +1,4 @@
+(ns fix.native.helper
+  "Loader fixture: a .jank sibling found through jank's module path.")
+
+(defn salutation [] "hello")

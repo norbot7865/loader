@@ -1,0 +1,115 @@
+(ns kmet.loader.test-native-loader
+  "kmet.loader.native-loader on ClojureNative: load fixture modules in a
+   fresh process, resources and disposal, and the documented reload/unload
+   limits (loader.md §6.6). Run from the loader checkout."
+  (:require [clojure.string :as str]
+            [clojure.test :as t :refer [deftest is testing]]
+            [kmet.loader.core :as ldr]
+            [kmet.loader.memory-loader :as mem]
+            [kmet.loader.native-loader :as native]))
+
+(def root "test/fixtures/native")
+
+(def flaky-open? (atom false))
+
+(defn- req [kind name] {:kind kind :name name})
+
+(defn- ex-data-of [f]
+  (try (f) nil
+       (catch cpp/jank.runtime.object_ref e (ex-data e))))
+
+(deftest locate-does-not-load
+  (let [l (native/native-loader {:roots [root]})
+        hits (ldr/find l (req :ns "fix.native.greeter"))]
+    (is (= 1 (count hits)))
+    (is (str/ends-with? (:file (first hits)) "fix/native/greeter.cljc"))
+    (is (identical? l (:loader (first hits))) "hits are homed in the native loader")
+    (is (str/ends-with? (:file (first (ldr/find l (req :ns "fix.native.helper")))) ".jank")
+        ".jank sources are found")
+    (is (nil? (find-ns 'fix.native.absent)) "find reads nothing")
+    (is (= 1 (count (ldr/find l (req :ns "fix.native.untouched")))))
+    (is (nil? (find-ns 'fix.native.untouched)) "find evaluates nothing")
+    (is (= [] (ldr/find l (req :ns "fix.native.absent"))))))
+
+(deftest load-evaluates-once-and-links
+  (let [l (native/native-loader {:roots [root]})
+        before (some-> (find-ns 'fix.native.greeter) (ns-resolve 'evaluations) deref deref)
+        n (ldr/load l (req :ns "fix.native.greeter"))]
+    (is (= 'fix.native.greeter (ns-name n)))
+    (is (= "hello, jank" ((ns-resolve n 'greet) "jank"))
+        "the nested require resolved through jank's module path")
+    (is (identical? n (ldr/resolve l (req :ns "fix.native.greeter"))))
+    (is (identical? n (ldr/load l (req :ns "fix.native.greeter"))) "linked, not re-read")
+    (is (= (inc (or before 0)) @@(ns-resolve n 'evaluations)) "one evaluation per loader")
+    (is (= :loader/miss (:type (ex-data-of #(ldr/load l (req :var "fix.native.greeter/greet")))))
+        "roots hold sources, not vars; vars come from a delegate (the host root)")))
+
+(deftest vars-resolve-through-the-host-root
+  (let [l (native/native-loader {:roots [root] :parent (ldr/root)})]
+    (ldr/load l (req :ns "fix.native.greeter"))
+    (is (identical? (ns-resolve 'fix.native.greeter 'greet)
+                    (ldr/load l (req :var "fix.native.greeter/greet"))))))
+
+(deftest second-loader-shares-the-global-namespace
+  (let [a (native/native-loader {:roots [root] :module-path? false})
+        b (native/native-loader {:roots [root] :module-path? false})
+        na (ldr/load a (req :ns "fix.native.greeter"))
+        after-a @@(ns-resolve na 'evaluations)
+        nb (ldr/load b (req :ns "fix.native.greeter"))]
+    (is (identical? na nb) "jank namespaces are global: no isolation")
+    (is (= (inc after-a) @@(ns-resolve nb 'evaluations))
+        "each loader evaluates its own load; defonce state survives")))
+
+(deftest failed-load-reports-forgets-and-retries
+  (reset! flaky-open? false)
+  (let [ns-before (str *ns*)
+        l (native/native-loader {:roots [root]})
+        d (ex-data-of #(ldr/load l (req :ns "fix.native.flaky")))]
+    (is (= :loader/load-failed (:type d)))
+    (is (= {:fixture :flaky} (:cause-data d)) "the thrown value survives")
+    (is (= ns-before (str *ns*)) "*ns* is restored")
+    (is (nil? (ldr/resolve l (req :ns "fix.native.flaky"))) "nothing linked")
+    (is (= 0 (:in-flight (ldr/status l))))
+    (is (not (contains? (loaded-libs) 'fix.native.flaky)) "the lib is forgotten")
+    (reset! flaky-open? true)
+    (let [n (ldr/load l (req :ns "fix.native.flaky"))]
+      (is (= :yes @(ns-resolve n 'ready)) "the retry re-evaluated the source"))))
+
+(deftest reader-errors-are-load-failures
+  (let [l (native/native-loader {:roots [root]})
+        d (ex-data-of #(ldr/load l (req :ns "fix.native.broken")))]
+    (is (= :loader/load-failed (:type d)))
+    (is (= "fix.native.broken" (:name d)))))
+
+(deftest resources-open-to-text
+  (let [l (native/native-loader {:roots [root]})
+        hit (first (ldr/find l (req :resource "fix/native/res/config.txt")))]
+    (is (str/starts-with? (:url hit) "file:/"))
+    (is (= "greeting = hello\n" (ldr/open-hit l hit)))
+    (is (= "greeting = hello\n" (ldr/load l (req :resource "fix/native/res/config.txt"))))
+    (is (= [] (ldr/find l (req :resource "fix/native/res/none.txt"))))))
+
+(deftest unload-closes-and-reports-retained-namespaces
+  (let [released (atom 0)
+        l (native/native-loader {:roots [root]
+                                 :release-fn (fn [_] (swap! released inc) {:resources 1})})
+        n (ldr/load l (req :ns "fix.native.greeter"))
+        rep (ldr/unload! l)]
+    (is (true? (:unloaded rep)))
+    (is (= 1 @released) "the caller's resources are released")
+    (is (= {:namespaces 1 :registrations 0 :resources 1
+            :retained-namespaces ['fix.native.greeter]}
+           (:released rep))
+        "compiled code cannot be freed; the namespaces stay live")
+    (is (identical? n (find-ns 'fix.native.greeter)))
+    (is (= "hello, x" ((ns-resolve n 'greet) "x")))
+    (is (= :loader/unloaded (:type (ex-data-of #(ldr/load l (req :ns "fix.native.helper"))))))
+    (is (true? (:already (ldr/unload! l))))))
+
+(deftest composes-with-policies
+  (let [l (ldr/deny (native/native-loader {:roots [root]}) #{'fix.native.flaky})]
+    (is (true? (:loader/denied (ex-data-of #(ldr/find l (req :ns "fix.native.flaky"))))))
+    (is (= 1 (count (ldr/find l (req :ns "fix.native.greeter"))))))
+  (let [mem-first (ldr/delegating (mem/memory {:resources {"fix/native/res/config.txt" "memory"}})
+                                  (native/native-loader {:roots [root]}))]
+    (is (= "memory" (ldr/load mem-first (req :resource "fix/native/res/config.txt"))))))
