@@ -1,7 +1,8 @@
 # loader
 
-Portable Loader abstraction for babashka, the JVM and Jolt: find, resolve,
-load and unload namespaces, vars, classes and resources through one contract.
+Portable Loader abstraction for babashka, the JVM, Jolt and ClojureNative
+(jank): find, resolve, load and unload namespaces, vars, classes and
+resources through one contract.
 
 Design and implementation notes: [src/kmet/loader/loader.md](src/kmet/loader/loader.md).
 
@@ -12,6 +13,14 @@ Design and implementation notes: [src/kmet/loader/loader.md](src/kmet/loader/loa
 
 The `:test` alias supplies the SCI backend on Jolt; the library itself
 declares no SCI dependency (loader.md §6.5).
+
+On ClojureNative, run the core conformance suite (`test_core.cljc`) from
+this checkout:
+
+    jank --module-path src:test run test/native_core.jank
+
+ClojureNative support covers the core, combinators and in-memory backend
+(loader.md §6.6). There is no SCI or native code backend yet.
 
 ## License
 

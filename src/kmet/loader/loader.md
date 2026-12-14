@@ -679,6 +679,39 @@ Each stage is independently mergeable and each must keep the sci backend's
 suite green: the native backend is an upgrade layered on the same protocol,
 never a second semantics.
 
+### 6.6 ClojureNative (jank) — map-based dispatch
+
+jank has no protocols, records or `reify` yet. `core.cljc` and
+`memory_loader.cljc` are shared, and on `:jank` they select:
+
+- **Dispatch.** A loader is a plain map with the `LoaderImpl` keys plus
+  `::impl`, a map of the five methods (`:find :resolve :load :parent
+  :unload!`). `find`, `resolve`, `load`, `parent` and `unload!` are ordinary
+  functions that call `(::impl l)`. A non-loader raises
+  `:loader/bad-loader`. Constructors, combinators, the link table, in-flight
+  claims and unload are the same code as on the other hosts. Only the method
+  bodies changed, from record methods to `impl-*` functions. Equality matches
+  records: loaders compare by value, and their state atoms keep them
+  distinct. A new backend supplies its own `::impl`, or uses `make-loader`.
+- **Host root.** Namespaces and vars come from `find-ns`/`ns-resolve`, as on
+  bb. There are no classes, so `:class` requests always miss. jank does not
+  expose `--module-path`, so resources are searched under the colon-separated
+  `KMET_LOADER_PATH`, read once (default `.`).
+- **Resources.** Hits carry `file:/abs/path` URLs. jank has no streams, so
+  `open-hit` and resource `load` return the resource's **text**. In-memory
+  byte arrays are not supported; use strings.
+- **url-search** probes `<ns>.jank` before `<ns>.cljc`, as jank's module
+  loader does.
+- **Not ported:** the SCI backend (no SCI on jank), `as-classloader` (raises
+  `:loader/no-classloader`, as on bb), and a code backend that calls jank's
+  module loader (`:ns-load-fn`). jank cannot unload or isolate modules: its
+  namespaces and JIT-compiled code stay global, so a native code backend can
+  only share the host's world (like the JVM row in §6) and cannot isolate it.
+- **Conformance.** `test/kmet/loader/test_core.cljc` runs unchanged in
+  meaning on both hosts. Its host seams (opened-resource text, worker
+  threads, bounded waits) are local helpers. The native runner is
+  `test/native_core.jank`.
+
 ### 6.2 Per-ctx deps resolution
 
 **Not the loader's job.** A loader receives its roots/sources; resolving a
