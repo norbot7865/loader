@@ -44,8 +44,10 @@
    ClassLoader backend (Phase 3) is still to come. `make-loader` is their
    constructor seam."
   (:refer-clojure :exclude [find resolve load])
-  (:require [babashka.fs :as fs]
-            [clojure.java.io :as io]
+  (:require #?(:jank [kmet.loader.native-fs :as fs]
+               :default [babashka.fs :as fs])
+            #?@(:jank []
+                :default [[clojure.java.io :as io]])
             [clojure.string :as str]))
 
 ;; ─── Requests, hits, state ─────────────────────────────────────────────────
@@ -190,32 +192,77 @@
     (when p (deliver p :done))))
 
 ;; ─── The protocol ──────────────────────────────────────────────────────────
+;; JVM, babashka and Jolt dispatch through the `Loader` protocol (Jolt's
+;; backend reifies it). jank has no protocols or records yet: a loader is a
+;; plain map whose `::impl` holds the five methods, and the method fns below
+;; dispatch on it explicitly (loader.md §0.7: dispatch follows the value).
 
-(defprotocol Loader
-  (find
-    [l req]
-    "Locate REQ without reading, compiling, opening or installing anything.
-     Returns ordered hits — [] on miss — and throws on :denied. Hits are
-     pure data; nothing is held between calls.")
-  (resolve
-    [l req]
-    "The linked definition for REQ from L's link table, or nil. Never
-     reads source and never installs.")
-  (load
-    [l x]
-    "Resolve (or accept) a hit, READ + initialize + link it, and return the
-     handle. X is a request or a hit from `find`; the only method that
-     reads. Misses and denials throw.")
-  (parent
-    [l]
-    "The delegate loader, or nil (bootstrap/root). For composite delegates
-     this is the primary member; `status` lists the rest.")
-  (unload!
-    [l]
-    "Close L: no new loads, already-resolved definitions stay live,
-     acquired host resources are released. Idempotent and non-blocking;
-     teardown errors are reported in the returned report map, never
-     thrown."))
+#?(:jank
+   (do
+     (defn- methods-of
+       [l]
+       (or (::impl l)
+           (throw (ex-info "not a loader" {:type :loader/bad-loader :value l}))))
+
+     (defn find
+       "Locate REQ without reading, compiling, opening or installing anything.
+        Returns ordered hits — [] on miss — and throws on :denied. Hits are
+        pure data; nothing is held between calls."
+       [l req]
+       ((:find (methods-of l)) l req))
+
+     (defn resolve
+       "The linked definition for REQ from L's link table, or nil. Never
+        reads source and never installs."
+       [l req]
+       ((:resolve (methods-of l)) l req))
+
+     (defn load
+       "Resolve (or accept) a hit, READ + initialize + link it, and return the
+        handle. X is a request or a hit from `find`; the only method that
+        reads. Misses and denials throw."
+       [l x]
+       ((:load (methods-of l)) l x))
+
+     (defn parent
+       "The delegate loader, or nil (bootstrap/root)."
+       [l]
+       ((:parent (methods-of l)) l))
+
+     (defn unload!
+       "Close L: no new loads, already-resolved definitions stay live,
+        acquired host resources are released. Idempotent and non-blocking;
+        teardown errors are reported in the returned report map, never
+        thrown."
+       [l]
+       ((:unload! (methods-of l)) l)))
+
+   :default
+   (defprotocol Loader
+     (find
+       [l req]
+       "Locate REQ without reading, compiling, opening or installing anything.
+        Returns ordered hits — [] on miss — and throws on :denied. Hits are
+        pure data; nothing is held between calls.")
+     (resolve
+       [l req]
+       "The linked definition for REQ from L's link table, or nil. Never
+        reads source and never installs.")
+     (load
+       [l x]
+       "Resolve (or accept) a hit, READ + initialize + link it, and return the
+        handle. X is a request or a hit from `find`; the only method that
+        reads. Misses and denials throw.")
+     (parent
+       [l]
+       "The delegate loader, or nil (bootstrap/root). For composite delegates
+        this is the primary member; `status` lists the rest.")
+     (unload!
+       [l]
+       "Close L: no new loads, already-resolved definitions stay live,
+        acquired host resources are released. Idempotent and non-blocking;
+        teardown errors are reported in the returned report map, never
+        thrown.")))
 
 ;; ─── The generic resolution body ───────────────────────────────────────────
 
@@ -241,9 +288,12 @@
           (concat (delegate-hits l req) (locate-hits l req)))))
 
 (defn- default-open
+  "Open a resource hit's URL. jank has no streams: file: URLs open to the
+   resource's text (`slurp`-compatible), other schemes to nil."
   [hit]
   (when-let [url (:url hit)]
-    (io/input-stream (io/as-url url))))
+    #?(:jank (when-let [path (fs/url->path url)] (slurp path))
+       :default (io/input-stream (io/as-url url)))))
 
 (defn- open*
   [l hit]
@@ -345,7 +395,7 @@
     (try
       (let [r (f l)]
         [(merge base (when (map? r) r)) []])
-      (catch Throwable e
+      (catch #?(:jank cpp/jank.runtime.object_ref :default Throwable) e
         [base [{:message (ex-message e) :exception e}]]))
     [base []]))
 
@@ -378,38 +428,53 @@
        :raced false
        :errors []})))
 
-(defrecord LoaderImpl [id parent delegate-fn locate-fn gate-fn open-fn
-                       release-fn ns-load-fn info state]
-  Loader
-  (find [l req]
-    (check-live! l)
-    (let [req (req-map req)]
+(defn- impl-find [l req]
+  (check-live! l)
+  (let [req (req-map req)]
+    (gate! l req)
+    (find* l req)))
+
+(defn- impl-resolve [l req]
+  (check-live! l)
+  (let [req (req-map req)]
+    (gate! l req)
+    (some-> (linked-entry l req) :value)))
+
+(defn- impl-load [l x]
+  (check-live! l)
+  (if (hit-map? x)
+    (let [hit (normalize-hit l nil x)]
+      (when-not (contains? request-kinds (:kind hit))
+        (bad-hit! hit "missing or invalid :kind"))
+      (when-not (string? (:name hit))
+        (bad-hit! hit "missing :name — hits carry the request name"))
+      (gate! l hit)
+      (load-hit l hit nil))
+    (let [req (req-map x)]
       (gate! l req)
-      (find* l req)))
-  (resolve [l req]
-    (check-live! l)
-    (let [req (req-map req)]
-      (gate! l req)
-      (some-> (linked-entry l req) :value)))
-  (load [l x]
-    (check-live! l)
-    (if (hit-map? x)
-      (let [hit (normalize-hit l nil x)]
-        (when-not (contains? request-kinds (:kind hit))
-          (bad-hit! hit "missing or invalid :kind"))
-        (when-not (string? (:name hit))
-          (bad-hit! hit "missing :name — hits carry the request name"))
-        (gate! l hit)
-        (load-hit l hit nil))
-      (let [req (req-map x)]
-        (gate! l req)
-        (if-let [e (linked-entry l req)]
-          (:value e)
-          (if-let [hit (first (find* l req))]
-            (load-hit l hit req)
-            (throw (miss! l req)))))))
-  (parent [l] (:parent l))
-  (unload! [l] (unload-run l)))
+      (if-let [e (linked-entry l req)]
+        (:value e)
+        (if-let [hit (first (find* l req))]
+          (load-hit l hit req)
+          (throw (miss! l req)))))))
+
+#?(:jank
+   (def ^:private native-methods
+     {:find impl-find
+      :resolve impl-resolve
+      :load impl-load
+      :parent (fn [l] (:parent l))
+      :unload! unload-run})
+
+   :default
+   (defrecord LoaderImpl [id parent delegate-fn locate-fn gate-fn open-fn
+                          release-fn ns-load-fn info state]
+     Loader
+     (find [l req] (impl-find l req))
+     (resolve [l req] (impl-resolve l req))
+     (load [l x] (impl-load l x))
+     (parent [l] (:parent l))
+     (unload! [l] (unload-run l))))
 
 ;; ─── Constructor seam for backends ─────────────────────────────────────────
 
@@ -439,16 +504,25 @@
    - :classloader host view — value or (fn [l]) — for `as-classloader`"
   [{:keys [id parent delegate-fn locate-fn gate-fn open-fn release-fn ns-load-fn
            roots delegates members context classloader]}]
-  (->LoaderImpl
-   (or id (next-id "loader"))
-   parent delegate-fn locate-fn gate-fn open-fn release-fn ns-load-fn
-   (cond-> {}
-     roots (assoc :roots (vec roots))
-     delegates (assoc :delegates (vec delegates))
-     members (assoc :members (vec members))
-     (some? context) (assoc :context context)
-     (some? classloader) (assoc :classloader classloader))
-   {:links (atom {}) :in-flight (atom {}) :unloaded? (atom false)}))
+  (let [id (or id (next-id "loader"))
+        info (cond-> {}
+               roots (assoc :roots (vec roots))
+               delegates (assoc :delegates (vec delegates))
+               members (assoc :members (vec members))
+               (some? context) (assoc :context context)
+               (some? classloader) (assoc :classloader classloader))
+        state {:links (atom {}) :in-flight (atom {}) :unloaded? (atom false)}]
+    #?(:jank
+       ;; A map stands in for the record: the same keys plus ::impl. Like
+       ;; records, loaders compare by value; their state atoms keep any two
+       ;; loaders distinct.
+       {::impl native-methods
+        :id id :parent parent :delegate-fn delegate-fn :locate-fn locate-fn
+        :gate-fn gate-fn :open-fn open-fn :release-fn release-fn
+        :ns-load-fn ns-load-fn :info info :state state}
+       :default
+       (->LoaderImpl id parent delegate-fn locate-fn gate-fn open-fn
+                     release-fn ns-load-fn info state))))
 
 ;; ─── Constructors and combinators ──────────────────────────────────────────
 
@@ -563,6 +637,36 @@
 
 ;; ─── Host root ─────────────────────────────────────────────────────────────
 
+#?(:jank
+   (cpp/raw "#include <cstdlib>
+#include <string>
+namespace kmet::loader::core {
+  inline std::string native_getenv(std::string const &k) {
+    char const *v{ std::getenv(k.c_str()) };
+    return v ? v : \"\";
+  }
+}"))
+
+#?(:jank
+   (do
+     (def ^:private module-path
+       "Roots searched for host resources on jank: KMET_LOADER_PATH (colon
+        separated) when set, else the working directory. jank does not expose
+        its --module-path to programs."
+       (delay
+         (let [p (cpp/kmet.loader.core.native_getenv "KMET_LOADER_PATH")]
+           (if (str/blank? p) ["."] (str/split p #":")))))
+
+     (defn- native-resource
+       [nm]
+       (some (fn [root]
+               (let [f (fs/file root nm)]
+                 (when (and (fs/exists? f) (not (fs/directory? f)))
+                   [{:kind :resource :url (fs/file-url f)}])))
+             @module-path))))
+
+#?(:jank (defn- no-classes [_req] nil))
+
 (defn- host-locate
   "The host's global world as hits: loaded namespaces, resolved vars, JDK
    classes, classpath resources. Locating (reading/evaluating) sources is
@@ -577,12 +681,16 @@
                (when (find-ns ns-sym)
                  (when-let [v (ns-resolve ns-sym (symbol var-name))]
                    [{:kind :var :cell v}])))))
-    :class (try
-             (when-let [c (Class/forName (:name req))]
-               [{:kind :class :class c}])
-             (catch Throwable _ nil))
-    :resource (when-let [u (io/resource (:name req))]
-                [{:kind :resource :url (str u)}])
+    ;; jank has no classes. Not a literal nil: a case whose branch and
+    ;; default are both literal nil is typed nil and rejects other branches.
+    :class #?(:jank (no-classes req)
+              :default (try
+                         (when-let [c (Class/forName (:name req))]
+                           [{:kind :class :class c}])
+                         (catch Throwable _ nil)))
+    :resource #?(:jank (native-resource (:name req))
+                 :default (when-let [u (io/resource (:name req))]
+                            [{:kind :resource :url (str u)}]))
     nil))
 
 (defonce ^:private root-loader
@@ -662,7 +770,8 @@
   "Strict ns-path candidates for NS-NAME, in probe order."
   [ns-name]
   (let [base (str/replace ns-name "." "/")]
-    [(str base ".clj") (str base ".cljc") (str base ".bb")]))
+    #?(:jank [(str base ".jank") (str base ".cljc")]
+       :default [(str base ".clj") (str base ".cljc") (str base ".bb")])))
 
 (defn- validate-root!
   "Construction is the eager-validation point: a root that is missing or
@@ -696,7 +805,9 @@
                       (for [root roots
                             :let [f (fs/file root (:name req))]
                             :when (fs/exists? f)]
-                        {:kind :resource :url (str (io/as-url f))}))
+                        {:kind :resource
+                         :url #?(:jank (fs/file-url f)
+                                 :default (str (io/as-url f)))}))
       nil)))
 
 (defn url-search
