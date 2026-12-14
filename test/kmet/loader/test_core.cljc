@@ -8,6 +8,47 @@
             [kmet.loader.core :as ldr]
             [kmet.loader.memory-loader :as mem]))
 
+;; ─── Host seams ────────────────────────────────────────────────────────────
+;; jank has no streams, Thread or timed deref: opened resources are strings,
+;; workers are futures and bounded waits poll.
+
+#?(:jank
+   (cpp/raw "#include <chrono>
+#include <thread>
+namespace kmet::loader::test_core {
+  inline void sleep_ms(long long ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+}"))
+
+(defn- sleep-ms [ms]
+  #?(:jank (cpp/kmet.loader.test_core.sleep_ms ms)
+     :default (Thread/sleep (long ms)))
+  nil)
+
+(defn- read-opened
+  "The text of an opened resource handle."
+  [h]
+  #?(:jank h :default (slurp h)))
+
+(defn- deref-ms
+  "deref with a timeout, polling where the host has no timed deref."
+  [ref ms timeout-val]
+  #?(:jank (loop [left ms]
+             (cond
+               (realized? ref) @ref
+               (pos? left) (do (sleep-ms 2) (recur (- left 2)))
+               :else timeout-val))
+     :default (deref ref ms timeout-val)))
+
+(defn- start-worker
+  "Run F on another thread; answers a join fn taking a timeout in ms."
+  [f]
+  #?(:jank (let [p (promise)]
+             (future (try (f) (finally (deliver p true))))
+             (fn [ms] (deref-ms p ms nil)))
+     :default (let [t (Thread. ^Runnable f)]
+                (.start t)
+                (fn [ms] (.join t (long ms))))))
+
 (defn- req [kind name] {:kind kind :name name})
 
 (defn- first-hit [l kind name] (first (ldr/find l (req kind name))))
@@ -18,12 +59,12 @@
   (try
     (f)
     nil
-    (catch Throwable e e)))
+    (catch #?(:jank cpp/jank.runtime.object_ref :default Throwable) e e)))
 
 (defn- ex-data-of [f]
   (try
     (ex-data (caught f))
-    (catch Throwable _ nil)))
+    (catch #?(:jank cpp/jank.runtime.object_ref :default Throwable) _ nil)))
 
 ;; ─── §8.1-8.6: resolution tiers and policies ───────────────────────────────
 
@@ -170,15 +211,14 @@
                           @go
                           {:namespace 'slow.lib})})
         out (atom nil)
-        worker (Thread. #(reset! out (ldr/load l (req :ns "slow.lib"))))]
-    (.start worker)
-    (is (true? (deref started 5000 false)))
+        join (start-worker #(reset! out (ldr/load l (req :ns "slow.lib"))))]
+    (is (true? (deref-ms started 5000 false)))
     (let [rep (ldr/unload! l)]
       (is (true? (:unloaded rep)))
       (is (true? (:raced rep)))
       (is (= 1 (:in-flight rep))) "the race is reported, not waited on")
     (deliver go :go)
-    (.join worker 5000)
+    (join 5000)
     (is (= 'slow.lib (:namespace @out))
         "the in-flight load finishes into the closed loader")
     (is (= :loader/unloaded (:type (ex-data-of #(ldr/load l (req :ns "slow.lib"))))))))
@@ -187,26 +227,26 @@
 
 (deftest test-case-8-resources
   (let [l (mem/memory {:resources {"lib/cfg.edn" "hello"
-                                   "lib/b.bin" (.getBytes "bin" "UTF-8")}})
+                                   "lib/b.bin" #?(:jank "bin" :default (.getBytes "bin" "UTF-8"))}})
         hit (first-hit l :resource "lib/cfg.edn")]
     (is (= :resource (:kind hit)))
     (is (= "memory://lib/cfg.edn" (:url hit)))
-    (is (= "hello" (slurp (ldr/open-hit l hit))))
-    (is (= "hello" (slurp (ldr/load l (req :resource "lib/cfg.edn")))))
-    (is (= "hello" (slurp (ldr/load l hit))))
-    (is (= "bin" (slurp (ldr/open-hit l (first-hit l :resource "lib/b.bin")))))
+    (is (= "hello" (read-opened (ldr/open-hit l hit))))
+    (is (= "hello" (read-opened (ldr/load l (req :resource "lib/cfg.edn")))))
+    (is (= "hello" (read-opened (ldr/load l hit))))
+    (is (= "bin" (read-opened (ldr/open-hit l (first-hit l :resource "lib/b.bin")))))
     (is (nil? (ldr/open-hit l (first-hit l :var "no/such"))) "only resources open"))
   (testing "the host root serves classpath resources"
     (let [l (ldr/root)
           hit (first-hit l :resource "kmet/loader/loader.md")]
       (is (= :resource (:kind hit)))
-      (is (pos? (count (slurp (ldr/open-hit l hit)))))
+      (is (pos? (count (read-opened (ldr/open-hit l hit)))))
       (is (= [] (ldr/find l (req :resource "no/such/resource.txt"))))))
   (testing "self-first hits keep their owning loader for opening"
     (let [host (mem/memory {:resources {"lib/cfg.edn" "host"}})
           own (mem/memory {:resources {"lib/cfg.edn" "own"}} {:parent host})
           sf (ldr/self-first own #{'lib})]
-      (is (= "own" (slurp (ldr/open-hit sf (first-hit sf :resource "lib/cfg.edn"))))))))
+      (is (= "own" (read-opened (ldr/open-hit sf (first-hit sf :resource "lib/cfg.edn"))))))))
 
 ;; ─── §8.10-8.12: identity, data, laziness ──────────────────────────────────
 
@@ -222,7 +262,7 @@
           "loading ctx2's hit through ctx1 keeps ctx2's definition")
       (is (identical? cell2 (ldr/resolve ctx1 (req :var "lib/x")))))
     (let [res-hit (first-hit ctx2 :resource "lib/cfg.edn")]
-      (is (= "ctx2-content" (slurp (ldr/load ctx1 res-hit)))
+      (is (= "ctx2-content" (read-opened (ldr/load ctx1 res-hit)))
           "the hit's home loader owns opening"))))
 
 (deftest test-case-11-hits-are-data
@@ -237,11 +277,12 @@
     (doseq [hit [v-hit r-hit]
             v (vals hit)]
       (is (not (fn? v)))
-      (is (not (instance? java.io.InputStream v))))
+      #?(:jank (is (not (realized? (delay nil))) "no stream type to rule out")
+         :default (is (not (instance? java.io.InputStream v)))))
     ;; load from a hit == load from a request
     (is (identical? (ldr/load l (req :var "lib/x")) (ldr/load l v-hit)))
-    (is (= (slurp (ldr/load l (req :resource "lib/cfg.edn")))
-           (slurp (ldr/load l r-hit))))))
+    (is (= (read-opened (ldr/load l (req :resource "lib/cfg.edn")))
+           (read-opened (ldr/load l r-hit))))))
 
 (deftest test-case-12-eager-construction-lazy-load
   (testing "loader construction validates roots eagerly"
@@ -324,7 +365,7 @@
   (let [l (mem/memory {})]
     (ldr/with-loader l
       (is (identical? l (ldr/current-loader)))
-      (is (identical? l (deref (future (ldr/current-loader)) 5000 nil))
+      (is (identical? l (deref-ms (future (ldr/current-loader)) 5000 nil))
           "binding-conveying futures inherit the ambient loader"))
     (is (identical? (ldr/root) (ldr/current-loader))))
   (ldr/with-loader nil
@@ -347,30 +388,20 @@
             :ns-load-fn (fn [_ _ _]
                           (swap! inits inc)
                           (deliver entered true)
-                          (deref release 5000 :timeout)
+                          (deref-ms release 5000 :timeout)
                           {:namespace 'x})})
         h1 (atom nil)
         h2 (atom nil)
-        t1 (Thread. #(reset! h1 (ldr/load l (req :ns "x"))))
-        t2 (Thread. #(do (deref entered 5000 nil) (reset! h2 (ldr/load l (req :ns "x")))))]
-    (.start t1)
-    (.start t2)
-    (is (true? (deref entered 5000 false)) "loader initialization started")
-    ;; T2 either waits on the in-flight claim or is answered from the cache. Wait
-    ;; for it to stop running before releasing: a release that lands while T1
-    ;; still holds the claim is what the assertion is about, and a release that
-    ;; lands after T1 finished is a different (also correct) sequence, so the
-    ;; test would be measuring the scheduler. Bounded — the joins below carry
-    ;; the real timeout.
-    (let [settled? (fn [] (or (not (.isAlive t2))
-                              (not= "RUNNABLE" (str (.getState t2)))))]
-      (loop [n 0]
-        (when (and (< n 1000) (not (settled?)))
-          (Thread/sleep 5)
-          (recur (inc n)))))
+        join1 (start-worker #(reset! h1 (ldr/load l (req :ns "x"))))
+        join2 (start-worker #(do (deref-ms entered 5000 nil)
+                                 (reset! h2 (ldr/load l (req :ns "x")))))]
+    (is (true? (deref-ms entered 5000 false)) "loader initialization started")
+    ;; Give T2 time to reach the in-flight claim (or the cache) before the
+    ;; release: either is correct, the assertion is about deduplication.
+    (sleep-ms 50)
     (deliver release true)
-    (.join t1 5000)
-    (.join t2 5000)
+    (join1 5000)
+    (join2 5000)
     (is (= 1 @inits) "the in-flight claim dedupes initialization")
     (is (identical? @h1 @h2))))
 

@@ -1,0 +1,15 @@
+(ns native-core
+  "Run the shared loader conformance suite on ClojureNative. Throws on
+   failure, so the exit status reflects the result. Run from the loader
+   checkout: jank --module-path src:test run test/native_core.jank"
+  (:require [clojure.test :as t]))
+
+;; The host root's resource roots (jank does not expose --module-path).
+;; Set before the suite loads so the root's lazy path list sees it.
+(cpp/raw "#include <cstdlib>")
+(cpp/setenv "KMET_LOADER_PATH" "src" 0)
+(require 'kmet.loader.test-core)
+
+(let [{:keys [fail error]} (t/run-tests 'kmet.loader.test-core)]
+  (when (pos? (+ fail error))
+    (throw (ex-info "native loader tests failed" {:fail fail :error error}))))
