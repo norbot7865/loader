@@ -18,9 +18,12 @@ On ClojureNative, run the core conformance suite (`test_core.cljc`) from
 this checkout:
 
     jank --module-path src:test run test/native_core.jank
+    jank --module-path src:test run test/native_loader.jank
+    jank --module-path src run test/native_fresh_load.jank
 
-ClojureNative support covers the core, combinators and in-memory backend
-(loader.md §6.6). There is no SCI or native code backend yet.
+ClojureNative support covers the core, combinators, the in-memory backend
+and a native code backend (`native_loader.jank`). Namespaces stay global and
+cannot be unloaded (loader.md §6.6). There is no SCI backend on jank.
 
 ## License
 

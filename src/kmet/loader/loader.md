@@ -702,15 +702,35 @@ jank has no protocols, records or `reify` yet. `core.cljc` and
   byte arrays are not supported; use strings.
 - **url-search** probes `<ns>.jank` before `<ns>.cljc`, as jank's module
   loader does.
-- **Not ported:** the SCI backend (no SCI on jank), `as-classloader` (raises
-  `:loader/no-classloader`, as on bb), and a code backend that calls jank's
-  module loader (`:ns-load-fn`). jank cannot unload or isolate modules: its
-  namespaces and JIT-compiled code stay global, so a native code backend can
-  only share the host's world (like the JVM row in §6) and cannot isolate it.
+- **Code backend:** `kmet.loader.native-loader/native-loader` (a `.jank`
+  file). It locates sources under its roots as `url-search` does, and its
+  `:ns-load-fn` evaluates the file in the jank runtime (`eval_file`).
+  - **Nested requires.** These go through jank's own module loader.
+    `:module-path? true`, the default, adds the roots to jank's module path.
+    This applies to the whole process and cannot be undone.
+  - **Failed loads.** A failed load becomes `:loader/load-failed`, with
+    `:cause-data` set to the thrown value's `ex-data`. `*ns*` is restored and
+    the lib is removed from `*loaded-libs*`, so a retry evaluates the file
+    again (§8.15). jank's own `require` does not do this; see
+    `docs/upstream-issues/2026-12-14-require-failure-error-ref` in the
+    workspace. The half-built namespace object is kept, because `remove-ns`
+    followed by recompiling it fails with a JIT symbol redefinition
+    (`…-remove-ns-reload-symbol-collision`).
+- **Limits.** jank cannot isolate or unload modules. Namespaces and
+  JIT-compiled code are global, so two native loaders over the same root
+  share one namespace object, as in the JVM row of §6. Each loader still
+  evaluates its own `load`, so `defonce` state survives. `unload!` closes the
+  loader (no new loads) and frees what `:release-fn` owns. It reports the
+  namespaces that stay live as `:released :retained-namespaces`. A changed
+  source is picked up by a new loader, or by `(require ns :reload)`.
+- **Not ported:** the SCI backend (no SCI on jank) and `as-classloader`,
+  which raises `:loader/no-classloader`, as on bb.
 - **Conformance.** `test/kmet/loader/test_core.cljc` runs unchanged in
   meaning on both hosts. Its host seams (opened-resource text, worker
   threads, bounded waits) are local helpers. The native runner is
-  `test/native_core.jank`.
+  `test/native_core.jank`. `test/native_loader.jank` covers the code
+  backend against `test/fixtures/native`. `test/native_fresh_load.jank`
+  loads a fixture module first in a fresh process.
 
 ### 6.2 Per-ctx deps resolution
 
