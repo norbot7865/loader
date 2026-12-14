@@ -1,0 +1,121 @@
+(ns kmet.loader.native-loader
+  "ClojureNative code backend for kmet.loader.core: a Loader that locates
+   namespace sources (.jank, then .cljc) and resources under its roots and
+   loads namespaces by evaluating the source file in the jank runtime.
+
+     (native-loader {:roots [\"ext/src\"] :parent (loader/root)})
+
+   What jank allows (loader.md §6.6):
+   - Namespaces are global. A namespace loaded here is visible everywhere,
+     like the JVM row of §6; there is no isolation between loaders.
+   - Nested requires inside a loaded file go through jank's own module
+     loader. With :module-path? (default true) the roots are appended to
+     jank's module path so they resolve; that is process-wide and cannot be
+     undone.
+   - A failed load reports the original thrown value as ex-info data and
+     forgets the half-loaded lib, so a later load re-evaluates it. The
+     namespace object is kept: removing it breaks reloading (jank reuses JIT
+     symbol names, see docs/upstream-issues remove-ns-reload-symbol-collision).
+   - unload! cannot free compiled code. It closes the loader (no new loads,
+     the generic contract) and reports the namespaces that stay live as
+     :retained-namespaces."
+  (:require [clojure.string :as str]
+            [kmet.loader.core :as loader]
+            [kmet.loader.native-fs :as fs]))
+
+(cpp/raw "#include <exception>
+#include <string>
+#include <jank/error.hpp>
+#include <jank/runtime/context.hpp>
+#include <jank/runtime/core/make_box.hpp>
+#include <jank/runtime/obj/persistent_vector.hpp>
+namespace kmet::loader::native_loader {
+  using namespace jank::runtime;
+
+  inline object_ref outcome(long long const status, object_ref const v) {
+    return make_box<obj::persistent_vector>(std::in_place, make_box(status), v);
+  }
+
+  /* [0 nil] loaded, [1 thrown-object], [2 jank-error-message], [3 std-message]. */
+  inline object_ref eval_file(std::string const &path) {
+    try {
+      __rt_ctx->eval_file(jtl::immutable_string{ path });
+      return outcome(0, jank_nil);
+    } catch(object_ref const &o) {
+      return outcome(1, o);
+    } catch(jank::error_ref const &e) {
+      return outcome(2, make_box(std::string{ e->message.data(), e->message.size() }));
+    } catch(std::exception const &e) {
+      return outcome(3, make_box(std::string{ e.what() }));
+    }
+  }
+
+  inline void add_module_path(std::string const &p) {
+    __rt_ctx->module_loader.add_path(jtl::immutable_string{ p });
+  }
+}")
+
+(defn- forget-lib!
+  "Drop LIB from *loaded-libs*, so require/load evaluate it again."
+  [lib]
+  (swap! @#'clojure.core/*loaded-libs* disj lib)
+  nil)
+
+(defn- eval-source!
+  "Evaluate the source file at PATH for namespace NS-SYM. Answers nil on
+   success, else an ex-info describing the failure."
+  [ns-sym path]
+  (let [[status v] (binding [*ns* *ns*]
+                     (cpp/kmet.loader.native_loader.eval_file path))]
+    (case status
+      0 nil
+      1 (ex-info (str "loading namespace " ns-sym " failed: "
+                      (or (ex-message v) (pr-str v)))
+                 {:type :loader/load-failed :kind :ns :name (str ns-sym)
+                  :file path :cause-data (ex-data v) :thrown v})
+      (ex-info (str "loading namespace " ns-sym " failed: " v)
+               {:type :loader/load-failed :kind :ns :name (str ns-sym)
+                :file path}))))
+
+(defn- ns-load
+  "The :ns-load-fn: evaluate the hit's file and answer the namespace."
+  [loaded]
+  (fn [_home hit _req]
+    (let [ns-sym (symbol (:name hit))
+          path (:file hit)]
+      (when-not (and path (fs/exists? path))
+        (throw (ex-info (str "source for namespace " ns-sym " vanished: " path)
+                        {:type :loader/unreadable :kind :ns :name (:name hit)})))
+      (when-let [err (eval-source! ns-sym path)]
+        (forget-lib! ns-sym)
+        (throw err))
+      (or (find-ns ns-sym)
+          (do (forget-lib! ns-sym)
+              (throw (ex-info (str "namespace " ns-sym " not found after loading " path)
+                              {:type :loader/unreadable :kind :ns :name (:name hit)}))))
+      (swap! loaded conj ns-sym)
+      (find-ns ns-sym))))
+
+(defn native-loader
+  "A Loader over ROOTS that loads namespaces into the jank runtime. OPTS:
+   :roots (required), :id, :parent (delegate loader), :module-path?
+   (default true: append ROOTS to jank's module path for nested requires),
+   :release-fn (extra teardown, merged into the unload! report)."
+  [{:keys [roots id parent module-path? release-fn] :or {module-path? true}}]
+  (let [base (loader/url-search roots)
+        roots (get-in (loader/status base) [:roots])
+        loaded (atom [])]
+    (when module-path?
+      (doseq [r roots]
+        (cpp/kmet.loader.native_loader.add_module_path (fs/absolute r))))
+    (loader/make-loader
+     {:id (or id (str "native:" (str/join ":" roots)))
+      :parent parent
+      :roots roots
+      ;; url-search's hits, re-homed here (opening and loading
+      ;; dispatch on the hit's :loader)
+      :locate-fn (fn [req] (mapv #(dissoc % :loader) (loader/find base req)))
+      :ns-load-fn (ns-load loaded)
+      :release-fn (fn [l]
+                    (merge {:retained-namespaces (vec (distinct @loaded))}
+                           (when release-fn (release-fn l))))})))
